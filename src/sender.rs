@@ -52,7 +52,9 @@ impl Sender {
         // ureq built with the `native-certs` feature trusts the system certificate store.
         let agent = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(30))
-            .user_agent("discord-log-pipe/0.1")
+            // Never follow redirects: a redirected POST would leak the webhook URL to the target.
+            .redirects(0)
+            .user_agent(concat!("discord-log-pipe/", env!("CARGO_PKG_VERSION")))
             .build();
         Sender {
             agent,
