@@ -1,6 +1,10 @@
 //! Packs sanitized log items into ```ansi blocks, filling each block to the
-//! character limit. Style is re-established at the start of every block so
-//! colors survive block/request boundaries.
+//! character limit. Blocks break only at line boundaries: when the next
+//! character would overflow, the block is closed at its last newline and the
+//! partial line moves to the next block. A single line longer than a block is
+//! hard-split mid-line, since it cannot fit any other way. Style is
+//! re-established at the start of every block so colors survive block/request
+//! boundaries.
 use crate::ansi::{Item, Style};
 
 /// "```ansi\n" + "\n```"
@@ -85,7 +89,9 @@ impl Batcher {
             };
             let need = sgr.as_ref().map_or(0, |s| s.len()) + c.len_utf16();
             if self.cur_len + need > cap && !self.cur.is_empty() {
-                self.close_block();
+                if !self.close_block_at_last_newline() {
+                    self.close_block();
+                }
                 continue;
             }
             if let Some(s) = sgr {
@@ -98,14 +104,42 @@ impl Batcher {
         }
     }
 
+    /// Split the pending block at its last newline: everything before it
+    /// becomes a closed block, the partial line after it stays pending. The
+    /// kept tail is replayed through `put` so the current style is
+    /// re-established at the start of the new block. Returns false when there
+    /// is no usable newline to split at (caller falls back to a hard split).
+    fn close_block_at_last_newline(&mut self) -> bool {
+        let Some(idx) = self.cur.rfind('\n') else {
+            return false;
+        };
+        if self.cur[..idx].trim_end().is_empty() {
+            return false;
+        }
+        let tail: Vec<char> = self.cur[idx + 1..].chars().collect();
+        let head = self.cur[..idx].trim_end().to_string();
+        self.push_block(head);
+        self.cur.clear();
+        self.cur_len = 0;
+        self.emitted = Style::default();
+        for c in tail {
+            self.put(c);
+        }
+        true
+    }
+
     fn close_block(&mut self) {
         let body = self.cur.trim_end();
         if !body.is_empty() {
-            self.blocks.push(format!("```ansi\n{body}\n```"));
+            self.push_block(body.to_string());
         }
         self.cur.clear();
         self.cur_len = 0;
         self.emitted = Style::default();
+    }
+
+    fn push_block(&mut self, body: String) {
+        self.blocks.push(format!("```ansi\n{body}\n```"));
         if self.blocks.len() == self.units.len() {
             let b = std::mem::take(&mut self.blocks);
             self.ready.push(b);
@@ -175,6 +209,40 @@ mod tests {
     }
 
     #[test]
+    fn blocks_split_at_newlines_not_mid_line() {
+        let mut b = Batcher::new(units_content_only());
+        let mut s = Sanitizer::new();
+        let line1 = "x".repeat(1500);
+        let line2 = "y".repeat(900);
+        feed(&mut b, &mut s, &line1);
+        feed(&mut b, &mut s, &line2);
+        let mut reqs = b.take_ready();
+        reqs.extend(b.flush());
+        // 1500 + 900 chars overflow one 2000 block; the break must land on the
+        // line boundary, not partway through line2.
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0][0], format!("```ansi\n{line1}\n```"));
+        assert_eq!(reqs[1][0], format!("```ansi\n{line2}\n```"));
+    }
+
+    #[test]
+    fn newline_split_reestablishes_style_in_next_block() {
+        let mut b = Batcher::new(units_content_only());
+        let mut s = Sanitizer::new();
+        let line1 = "r".repeat(1500);
+        let line2 = "r".repeat(900);
+        feed(&mut b, &mut s, &format!("\x1b[1;31m{line1}"));
+        feed(&mut b, &mut s, &line2);
+        let mut reqs = b.take_ready();
+        reqs.extend(b.flush());
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs[0][0].starts_with("```ansi\n\x1b[0;1;31m"));
+        assert!(reqs[1][0].starts_with("```ansi\n\x1b[0;1;31m"));
+        assert_eq!(reqs[0][0].matches('r').count(), 1500);
+        assert_eq!(reqs[1][0].matches('r').count(), 900);
+    }
+
+    #[test]
     fn style_reestablished_in_next_block() {
         let mut b = Batcher::new(units_content_only());
         let mut s = Sanitizer::new();
@@ -210,7 +278,9 @@ mod tests {
         assert!(utf16(&r[1]) <= 4096);
         assert!(utf16(&r[2]) <= 1904);
         assert!(utf16(&r[1]) + utf16(&r[2]) <= EMBED_TOTAL_LIMIT);
-        assert!(utf16(&r[0]) + utf16(&r[1]) + utf16(&r[2]) > 7800);
+        // blocks break at line boundaries, so each block can fall short of its
+        // limit by up to one 100-char line
+        assert!(utf16(&r[0]) + utf16(&r[1]) + utf16(&r[2]) > 7600);
     }
 
     #[test]
